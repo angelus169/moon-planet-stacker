@@ -17,7 +17,8 @@ It works with the SeeStar and with the other telescope.
 WHAT YOU GET
    name.png            finished picture (black and white for the Moon)
    name_colour.png     Moon in natural colour
-   name_mineral.png    Moon with strongly boosted colour
+   name_mineral.png    Moon with strongly boosted colour (left out for hazy phone
+                       videos, because the colours would not be real)
    ..._16bit.tif       the same pictures for further editing
 
 VIDEO TYPES
@@ -28,7 +29,9 @@ VIDEO TYPES
 TIPS
  - Put "Jupiter" or "Saturn" in the file name. Jupiter then gets rotation
    correction (it also needs the .txt settings file saved beside the video).
- - Close other heavy programs first: big videos use a lot of memory.
+ - Close other heavy programs first: big videos use a lot of memory. If a
+   video does not fit, the tool uses as many evenly spread frames as it can.
+ - 4K phone videos are stacked at half size unless they hold real 4K detail.
 
 OPTIONS (for the command line)
    --sharpen 0.5       gentler (0 = none, 1 = normal, 2 = strong)
@@ -42,3 +45,9 @@ OPTIONS (for the command line)
 
 It uses the Python that comes with Siril (OpenCV and NumPy). If Siril is
 removed, the tool stops working until Siril is installed again.
+
+EARLIER VERSIONS
+   This folder is a git repository. To see its history, in PowerShell:
+   git -C "D:\astophotography\Stacker" log --oneline
+   To go back to the version before the phone-video changes:
+   git -C "D:\astophotography\Stacker" checkout before-phone-video-changes -- stacker.py

@@ -21,7 +21,7 @@ PATTERNS = {8: 'RGGB', 9: 'GRBG', 10: 'GBRG', 11: 'BGGR'}
 class Video:
     """SER, uncompressed AVI, or anything OpenCV can decode (MP4, MOV...)."""
     def __init__(s, path, bayer=None):
-        s.path = path; s.start = s.end = None; s.kind = 'raw'; s.flip = False; s.be = False
+        s.path = path; s.start = s.end = None; s.kind = 'raw'; s.half = s.flip = False; s.be = False
         pat = s.sidecar()
         with open(path, 'rb') as f: head = f.read(178)
         if head[:14] == b'LUCAM-RECORDER':
@@ -33,11 +33,13 @@ class Video:
         elif not (head[:4] == b'RIFF' and s.avi()):
             s.kind = 'cv'; c = cv2.VideoCapture(path); ok, f = c.read()
             if not ok: raise ValueError('cannot read this video')
-            s.h, s.w = f.shape[:2]; s.ch = 3; s.rgb = False; s.dt = np.uint8; s.n = max(1, int(c.get(cv2.CAP_PROP_FRAME_COUNT))); c.release()
+            s.h, s.w = f.shape[:2]; s.full = s.w, s.h; s.ch = 3; s.rgb = False; s.dt = np.uint8; s.n = max(1, int(c.get(cv2.CAP_PROP_FRAME_COUNT))); c.release()
         if s.kind == 'raw': s.n = len(s.off)
         if s.n < 20: raise ValueError(f'only {s.n} frames, too few to stack')
         s.bayer = 'RGB' if s.ch == 3 else (bayer or pat or 'RGGB')
         s.guess = s.ch == 1 and not (bayer or pat)
+    def shrink(s, on=True): # half size, for 4K phone videos whose pixels are finer than their detail
+        if on != s.half: s.w, s.h = (s.w//2, s.h//2) if on else (s.full[0], s.full[1]); s.half = on
     def sidecar(s): # capture settings text file written by SharpCap-style apps and the SeeStar
         for p in (s.path+'.txt', os.path.splitext(s.path)[0]+'.txt'):
             if os.path.exists(p):
@@ -82,7 +84,7 @@ class Video:
                 while at < i and c.grab(): at += 1
                 ok, f = c.read(); at += 1
                 if not ok: break
-                yield j, f[..., ::-1]
+                yield j, (cv2.resize(f, (s.w, s.h), interpolation=cv2.INTER_AREA) if s.half else f)[..., ::-1]
             c.release(); return
         with open(s.path, 'rb', buffering=0) as f:
             for j, i in enumerate(ids):
@@ -200,16 +202,27 @@ def drizzle(a):
         dx, dy, qr = [cv2.remap(v, X, Y, 1, borderMode=1) for v in (dx, dy, qr)]
         u = np.rint((X-dx)*Z).astype('i4'); t = np.rint((Y-dy)*Z).astype('i4'); ok = (u >= 0) & (t >= 0) & (u < Wd*Z) & (t < H*Z); ix = t*Wd*Z+u
         f = F[k].astype('f4')*np.float32(SCALE*g); W_ = np.clip((qr-(1-FR[0]))/.1+.5, 0, 1); ch = range(3) if f.ndim == 3 else [None]
+        if f.ndim == 3:
+            i = ix[ok]; w_ = W_[ok]; nw_, n1_ = np.bincount(i, w_, M), np.bincount(i, None, M)
+            for c in ch: v = f[..., c][ok]; q = slice(c*M, c*M+M); out[0, k % 2, 0, q] += np.bincount(i, w_*v, M); out[0, k % 2, 1, q] += nw_; out[1, k % 2, 0, q] += np.bincount(i, v, M); out[1, k % 2, 1, q] += n1_
+            continue
         for c in ch:
             i = ((CHAN if c is None else c)*M+ix)[ok]; v = (f if c is None else f[..., c])[ok]; w_ = W_[ok]
             out[0, k % 2, 0] += np.bincount(i, w_*v, 3*M); out[0, k % 2, 1] += np.bincount(i, w_, 3*M); out[1, k % 2, 0] += np.bincount(i, v, 3*M); out[1, k % 2, 1] += np.bincount(i, None, 3*M)
     return out
 
+def fine_detail(v, box, n=512):
+    """4K compressed video: is there real detail finer than half size could hold? Returns how well two mini-stacks agree, coarse to fine."""
+    x, y = [int(np.clip((a+b)//2-n//2, 0, m-n)) for a, b, m in ((box[0], box[2], v.w), (box[1], box[3], v.h))]
+    C = [mono_of(f[y:y+n, x:x+n], v.bayer).astype('f4') for _, f in v.frames(range(min(v.n, 240)))]; b = lambda m: G(m, 1.5)-G(m, 12)
+    C = [C[i] for i in np.argsort([-(G(m, 1)-G(m, 3)).std() for m in C])[:120]]; w = cv2.createHanningWindow((n, n), cv2.CV_32F); r = C[0]
+    for _ in range(2): S = [cv2.warpAffine(m, np.float64([[1, 0, d[0]], [0, 1, d[1]]]), (n, n), flags=2 | 16) for m in C for d in [cv2.phaseCorrelate(b(r), b(m), w)[0]]]; r = np.mean(S, 0).astype('f4')
+    e = n//10; return resolution(*[np.mean(S[i::2], 0)[e:-e, e:-e] for i in (0, 1)])[0]
 def stack_moon(v, scale, box, keep):
     pad = 70; full = (box[2]-box[0] > .85*v.w) or (box[3]-box[1] > .85*v.h)
     x0, y0, x1, y1 = (0, 0, v.w, v.h) if full else (max(0, box[0]-pad), max(0, box[1]-pad), min(v.w, box[2]+pad), min(v.h, box[3]+pad)); x0, y0 = int(x0)//2*2, int(y0)//2*2; x1, y1 = x0+(int(x1)-x0)//2*2, y0+(int(y1)-y0)//2*2
-    sh1 = (y1-y0, x1-x0)+((3,) if v.ch == 3 else ()); one = int(np.prod(sh1))*v.dt().itemsize; free = free_ram(); cap = int(free*.4/one); nw1 = int(np.clip(free*.25/(sh1[0]*sh1[1]*120), 2, WORKERS)); step = max(1, int(np.ceil(v.n/max(cap, 50)))); ids = np.arange(0, v.n, step); n = len(ids)
-    if step > 1: say(f'  using every {step}th frame to fit in memory')
+    sh1 = (y1-y0, x1-x0)+((3,) if v.ch == 3 else ()); one = int(np.prod(sh1))*v.dt().itemsize; free = free_ram(); cap = int(free*.4/one); nw1 = int(np.clip(free*.25/(sh1[0]*sh1[1]*120), 2, WORKERS)); n = min(v.n, max(cap, 50)); ids = np.linspace(0, v.n-1, n).astype(int)
+    if n < v.n: say(f'  using {n} of {v.n} frames, spread evenly, to fit in memory')
     S = shared_memory.SharedMemory(create=True, size=n*one)
     try:
         fr = np.ndarray((n,)+sh1, v.dt, buffer=S.buf); init = ((S.name, (n,)+sh1, v.dt, v.bayer, scale, keep),); attach(init[0])
@@ -250,7 +263,7 @@ def stack_moon(v, scale, box, keep):
         if c[19] > .5 and len(use) >= 150 and v.ch == 1: # real detail right at the pixel limit -> the camera undersamples
             Z = 2; say('  fine detail reaches the pixel limit: using 2x drizzle'); t = run(2); c, f50 = resolution(*[build(t, 2, (h,))[0][1] for h in (0, 1)])
         img, cov = build(t, Z); valid = (cov.min(0) > .1*np.median(cov[1][cov[1] > 0])).astype('u1'); valid = cv2.erode(cv2.morphologyEx(valid, cv2.MORPH_CLOSE, np.ones((5, 5))), np.ones((9*Z, 9*Z)), borderValue=0)
-        img = align_colour(img, 1.2*Z, 6*Z, 10*Z); return dict(c=img, valid=valid, clip=clipped(img, valid > 0, Z), Z=Z, f50=f50, frames=len(use), colour=v.bayer != 'MONO')
+        img = align_colour(img, 1.2*Z, 6*Z, 10*Z); return dict(c=img, valid=valid, clip=clipped(img, valid > 0, Z), Z=Z, f50=f50, frames=len(use), colour=v.bayer != 'MONO', compressed=v.kind == 'cv')
     finally:
         global F; F = None
         fr = None
@@ -268,6 +281,21 @@ def clipped(c, V, Z): # soft mask of overexposed areas, recognised by a flat pla
         t = np.percentile(x[V], 99.9); h = (x > .95*t) & V
         if h.sum() > .004*V.sum(): o |= (x > .9*t) & V
     return np.clip(G(cv2.dilate(o, np.ones((9*Z, 9*Z))).astype('f4'), 4*Z)*1.3, 0, 1)
+def find_haze(L, V, Z):
+    """Stray light around the Moon in phone-through-eyepiece video. Returns (Moon mask, haze brightness everywhere, fade), or None if the sky is dark."""
+    sm = G(L, 2*Z); hi = np.percentile(L[V], 99); q = np.clip(sm/hi*255, 0, 255).astype('u1'); T = cv2.threshold(q[V][None], 0, 255, cv2.THRESH_OTSU)[0]
+    n, lb, st, _ = cv2.connectedComponentsWithStats(((q > T) & V).astype('u1'))
+    if n < 2: return None
+    m = (lb == 1+st[1:, 4].argmax()).astype('u1'); n, lb, st, _ = cv2.connectedComponentsWithStats(1-m); b = np.unique(np.r_[lb[0], lb[-1], lb[:, 0], lb[:, -1]]); m = np.where(np.isin(lb, b[b > 0]), 0, 1).astype('u1') # fill dark seas
+    d = cv2.distanceTransform(1-m, 2, 5); out = V & (d > 14*Z)
+    if out.mean() < .02 or np.median(sm[out]) < .06*hi or np.median(sm[out]) > .6*np.median(sm[m > 0]): return None
+    k = 8; sz = L.shape[::-1]; f = lambda x: cv2.resize(x.astype('f4'), None, fx=1/k, fy=1/k, interpolation=cv2.INTER_AREA); a, w = f(np.where(out, L, 0)), f(out); h = np.zeros_like(a); c = h.copy()
+    for t in (4*Z, 12*Z, 40*Z): z = np.clip(G(w, t)*6, 0, 1)*(1-c); h += z*G(a, t)/np.maximum(G(w, t), 1e-6); c += z # nearest sky wins
+    h = cv2.resize(G(np.where(c > .01, h/np.maximum(c, .01), np.median(sm[out])).astype('f4'), 3*Z), sz, interpolation=cv2.INTER_CUBIC)
+    # sunlit limb = steep edge: cut close. Shadow edge = gentle: keep whatever is still brighter than the haze
+    e = cv2.morphologyEx(m, cv2.MORPH_GRADIENT, np.ones((3, 3), 'u1')) & cv2.erode(V.astype('u1'), np.ones((9, 9)), borderValue=0); g = np.hypot(cv2.Sobel(sm, cv2.CV_32F, 1, 0, scale=.125), cv2.Sobel(sm, cv2.CV_32F, 0, 1, scale=.125))*Z/hi; w = e.astype('f4')
+    st_ = cv2.resize(G(f(g*w), 4*Z)/np.maximum(G(f(w), 4*Z), 1e-4), sz); limb = np.clip((st_-.017)/.006, 0, 1); x = np.clip(((sm-h)/hi-.03)/.09, 0, 1); x = x*x*(3-2*x)
+    soft = np.maximum(m, x*np.clip(2-d/(30*Z), 0, 1)); di = cv2.distanceTransform(m, 2, 5); hard = np.clip((di-d)/(3.*Z)-.3, 0, 1); return m > 0, h, G((limb*hard+(1-limb)*soft).astype('f4'), .7*Z)
 def finish_moon(r, sharpen):
     L, c = lum(r['c']); V = r['valid'] > 0; Z = r['Z']; hi = np.percentile(L[V], 99); sm = G(L, 3*Z); yy, xx = np.mgrid[:L.shape[0], :L.shape[1]].astype('f4')
     low = np.percentile(sm[V], 1); dark = (sm < low+.14*(hi-low)) & V; dt = np.abs(G(L, Z)-G(L, 5*Z))/hi # sky = dark, smooth and different from the Moon
@@ -277,7 +305,9 @@ def finish_moon(r, sharpen):
         ys, xs = np.nonzero(far); k = slice(None, None, max(1, len(ys)//20000)); ys, xs = ys[k], xs[k]; q = sm[ys, xs]; basis = lambda y, x, e: np.stack([np.ones_like(e), x/1e3, y/1e3, np.exp(-e/(25*Z)), np.exp(-e/(80*Z))], -1); X = basis(ys, xs, d[ys, xs]); w = np.ones(len(ys), bool)
         for _ in range(6): p = np.linalg.lstsq(X[w], q[w], rcond=None)[0]; e = q-X@p; w = e < max(1.5*e[w].std(), .3)
         sky = np.clip(basis(yy, xx, d)@p, q[w].min(), q[w].max()).astype('f4')+max(.8, 1.3*e[w].std())
-    D0 = np.maximum(L-sky, 0); D0 = np.where(V, D0, cv2.dilate(D0*V, np.ones((9, 9)))).astype('f4')
+    hz = find_haze(L, V, Z) if r.get('compressed') else None
+    if hz: moon, sky, fade = hz; has_sky = False; say('  hazy sky: removing stray light, no mineral picture (its colours would not be real)')
+    D0 = np.maximum(L-sky, 0)*(fade if hz else 1); D0 = np.where(V, D0, cv2.dilate(D0*V, np.ones((9, 9)))).astype('f4')
     if has_sky: # leftover glow beside the sharp sunlit limb (never on the shadow side): look 8 px inside the nearest edge
         q = G(d, 2*Z); gx, gy = cv2.Sobel(q, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(q, cv2.CV_32F, 0, 1, ksize=3); g = np.hypot(gx, gy)+1e-3; inside = cv2.remap(sm.astype('f4'), xx-gx/g*(d+8*Z), yy-gy/g*(d+8*Z), 1, borderMode=1)/hi
         D0 = (D0*(1-np.clip(G(np.clip((inside-.4)/.15, 0, 1), 3*Z), 0, 1)*np.clip((d-1.5*Z)/(2*Z), 0, 1))).astype('f4')
@@ -285,14 +315,15 @@ def finish_moon(r, sharpen):
     m = (np.clip((G(D0, 3)-2)/8, 0, 1)*V).astype('f4'); lo = G(D*m, 30*Z**.5)/np.maximum(G(m, 30*Z**.5), .03); D = D+.38*min(sharpen, 1.5)*(D-lo)*m
     x = np.maximum(D-1.5, 0)/np.percentile(D[moon], 99.7); x = x**.75; k = .8; x = np.where(x > k, k+(1-k)*np.tanh((x-k)/(1-k)), x)
     if has_sky: x = x*np.clip(G(cv2.dilate((moon | (G(D0, 2*Z) > .015*hi)).astype('u1')*(d < 60*Z).astype('u1'), np.ones((41, 41))).astype('f4'), 10)*2-.5, 0, 1)
+    if hz: x = x*fade
     x = (x*cv2.erode(V.astype('u1'), np.ones((3, 3)), borderValue=0)).astype('f4'); out = {'': np.dstack([x]*3)}
     if r['colour']:
         w = cv2.erode(moon.astype('u1'), np.ones((5, 5))).astype('f4'); q = []; Ls = np.maximum(L-sky, 0)*w
         for y in c: q.append(np.log((G(np.maximum(y-sky, 0)*w, 2*Z)+1)/(G(Ls, 2*Z)+1)))
         good = moon & (r['clip'] < .05); good = good if good.any() else moon; q = np.array([(z-np.median(z[good]))*np.clip(G(w, 3*Z)*2-1, 0, 1)*(1-r['clip']) for z in q]) # no invented colour where the video is overexposed
-        for nm, sat in (('_colour', 1.6), ('_mineral', 7)):
+        for nm, sat in (('_colour', 1.6), ('_mineral', 7))[:1 if hz else 2]:
             e = np.exp(np.clip(np.array([G(z, .5+sat/4) for z in q])*sat, -.7, .7)); Y = .3*e[0]+.59*e[1]+.11*e[2]; out[nm] = np.dstack([x*e[i]/Y for i in (0, 1, 2)])
-    ys, xs = np.nonzero(V if not has_sky else cv2.dilate(((moon & V) | (G(x, 2) > .03)).astype('u1'), np.ones((60*Z+1,)*2)) & V.astype('u1')); return {k: z[ys.min():ys.max()+1, xs.min():xs.max()+1] for k, z in out.items()}
+    ys, xs = np.nonzero(V if not (has_sky or hz) else cv2.dilate(((moon & V) | (G(x, 2) > .03)).astype('u1'), np.ones((60*Z+1,)*2)) & V.astype('u1')); return {k: z[ys.min():ys.max()+1, xs.min():xs.max()+1] for k, z in out.items()}
 
 def mosaic(rs, names):
     """Join overlapping Moon stacks; returns one stack-like result."""
@@ -326,7 +357,7 @@ def mosaic(rs, names):
         for k in range(3):
             y = cv2.remap(x[k], gx+fl[0], gy+fl[1], 2); a, b = G(y, 6), G(M[k], 6); s = ov & (a < 200) & (b < 200); g, o = np.polyfit(a[s][::7], b[s][::7], 1); M[k] = M[k]*(1-w)+(g*y+o)*w
         C = ((C > 0) | (V > 0)).astype('u1')
-    return dict(c=M[:3], clip=np.clip(M[3], 0, 1), valid=C, Z=Zm, f50=float(np.mean([rs[i]['f50']*(2 if rs[i]['Z'] > Zm else 1) for i in order])), frames=sum(rs[i]['frames'] for i in order), colour=all(r['colour'] for r in rs))
+    return dict(c=M[:3], clip=np.clip(M[3], 0, 1), valid=C, Z=Zm, f50=float(np.mean([rs[i]['f50']*(2 if rs[i]['Z'] > Zm else 1) for i in order])), frames=sum(rs[i]['frames'] for i in order), colour=all(r['colour'] for r in rs), compressed=all(r.get('compressed') for r in rs))
 
 # ------------------------------------------------------------------ planets
 PZ, NB = 2, 5; ROT = 360/(9.925*3600) # Jupiter, degrees per second
@@ -446,6 +477,9 @@ def main():
             v = Video(p, a.bayer); scale, box, size = survey(v); kind = a.type or ('planet' if size < 300 and size < .5*min(v.w, v.h) or size < 110 else 'moon'); low = nm.lower(); say(f'  {v.n} frames, {v.w}x{v.h}, {v.bayer}, looks like: {kind}')
             if v.guess: say('  colour pattern unknown, assuming RGGB (use --bayer if colours look wrong)')
             if v.kind == 'cv': say('  compressed video: expect less detail than from RAW')
+            if kind == 'moon' and v.kind == 'cv' and min(v.w, v.h) >= 1600:
+                if fine_detail(v, box)[12:17].mean() < .8: v.shrink(); box = [q/2 for q in box]; say('  4K video without 4K detail: working at half size')
+                else: say('  real 4K detail found: working at full size')
             if kind == 'moon': r = stack_moon(v, scale, box, (a.keep or 35)/100); save(folder, nm, finish_moon(r, a.sharpen))
             else:
                 r = stack_planet(v, scale, size, (a.keep or 25)/100); r['name'] = 'jupiter' if 'jup' in low else 'saturn' if 'sat' in low or 'saturn' in os.path.abspath(p).lower() else ''; save(folder, nm, finish_planet(combine_planet([r], r['name'] == 'jupiter'), a.sharpen, r['name'] == 'saturn'))
