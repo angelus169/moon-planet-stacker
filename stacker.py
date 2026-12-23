@@ -397,7 +397,7 @@ def stack_planet(v, scale, size, keep):
         for _ in range(4):
             top = o[:max(20, min(500, len(o)//20))]; S = spec(ref); d = pool.map(pshift, [(C[k], S) for k in top], chunksize=8); ref = np.mean([move(mono_of(C[k], v.bayer), e) for k, e in zip(top, d)], 0).astype('f4')
             m = ref-np.median(ref[:8]); m = (m > .3*m.max()).astype('f4'); ref = move(ref, ((m*PX).sum()/m.sum()-n/2, (m*PY).sum()/m.sum()-n/2))
-        S = spec(ref); d = np.array(pool.map(pshift, [(C[k], S) for k in use], chunksize=8)); tb = np.array([ok[k]*NB//len(R_) for k in use]); t = 0; J = WORKERS*2
+        S = spec(ref); d = np.array(pool.map(pshift, [(C[k], S) for k in use], chunksize=8)); tb = np.array([ok[k]*NB//len(R_) for k in use]); t = 0; J = max(1, min(WORKERS*2, len(use)//4)) # at least 4 frames per job, so both half-stacks get some
         for x in pool.imap_unordered(pdriz, [([C[k] for k in use[i::J]], d[i::J], tb[i::J]) for i in range(J)]): t = t+x
     if v.bayer == 'MONO': M = n*n*PZ*PZ; t = np.concatenate([t[..., M:2*M]]*3, -1)
     return dict(t=t, n=n*PZ, start=v.start, end=v.end, frames=len(use), colour=v.bayer != 'MONO')

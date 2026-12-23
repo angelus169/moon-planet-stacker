@@ -1,9 +1,10 @@
 @echo off
 setlocal DisableDelayedExpansion
-title Moon and planet stacker
-set "PYEXE=%LOCALAPPDATA%\siril\venv\Scripts\python.exe"
+title Moon and planet stacker - join
+set "PYEXE=%~dp0.venv\Scripts\python.exe"
+if not exist "%PYEXE%" set "PYEXE=%LOCALAPPDATA%\siril\venv\Scripts\python.exe"
 if not exist "%PYEXE%" (
-  echo Python from Siril was not found. Open Siril and run any Python script once, then try again.
+  echo Please double-click "Install.bat" first. It is needed only once.
   pause
   exit /b 1
 )
